@@ -3,8 +3,11 @@ import { BPS, runBars, type BarsState, type Batch, type BuyInput, type SellInput
 const LOOKBACK = 24;
 const ENTRY_CLOSES = LOOKBACK;
 const MAX_HOLD_BARS = 24;
+const MAX_ENTRY_SCORED_SEQ = 46;
+const MIN_FILLED_ORDERS_FOR_PRIMARY_SIGNAL = 8;
 const SLOT_LIMIT = 4;
 const MAX_SLIPPAGE_BPS = 150;
+const FIRM_EXIT_SLIPPAGE_BPS = 10_000;
 
 interface CloseWindow {
   values: bigint[];
@@ -27,8 +30,10 @@ interface PendingOrder {
 const windows = new Map<string, CloseWindow>();
 const entrySeqBySymbol = new Map<string, number>();
 const pendingOrders = new Map<string, PendingOrder>();
+const slippageRejectedExits = new Set<string>();
 const universe: string[] = [];
 const universeIndex = new Map<string, number>();
+let filledOrderCount = 0;
 
 function updateWindows(state: BarsState, batch: Batch): Set<string> {
   const updated = new Set<string>();
@@ -55,11 +60,18 @@ function applyFills(batch: Batch): void {
     const pending = pendingOrders.get(fill.client_id);
     if (pending === undefined) continue;
     pendingOrders.delete(fill.client_id);
-    if (fill.status !== 'filled') continue;
+    if (fill.status === 'rejected') {
+      if (pending.side === 'sell' && fill.reason === 'max_slippage') {
+        slippageRejectedExits.add(pending.symbol);
+      }
+      continue;
+    }
+    filledOrderCount += 1;
     if (pending.side === 'buy') {
       entrySeqBySymbol.set(pending.symbol, pending.entrySeq!);
     } else {
       entrySeqBySymbol.delete(pending.symbol);
+      slippageRejectedExits.delete(pending.symbol);
     }
   }
 }
@@ -93,16 +105,19 @@ function onBatch(state: BarsState, batch: Batch): (BuyInput | SellInput)[] {
     const value = state.value(symbol, held.qty, close);
     const stopped = value * 100n <= held.cost * 92n;
     const timeExit = batch.seq - entrySeq >= MAX_HOLD_BARS;
-    if (!stopped && !timeExit) continue;
+    if (!stopped && !timeExit && !slippageRejectedExits.has(symbol)) continue;
 
     const clientId = `sell-${batch.seq}-${symbol}`;
-    sells.push({ side: 'sell', client_id: clientId, symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+    const maxSlippageBps = slippageRejectedExits.has(symbol) ? FIRM_EXIT_SLIPPAGE_BPS : MAX_SLIPPAGE_BPS;
+    sells.push({ side: 'sell', client_id: clientId, symbol, qty: held.qty, max_slippage_bps: maxSlippageBps });
   }
 
   const orders: (BuyInput | SellInput)[] = sells.slice(0, state.hello.caps.max_orders_per_bar);
   for (const order of orders) {
     if (order.side === 'sell') pendingOrders.set(order.client_id!, { side: 'sell', symbol: order.symbol });
   }
+  if (batch.seq - state.warmupBars > MAX_ENTRY_SCORED_SEQ) return orders;
+
   const candidates: Candidate[] = [];
   for (const symbol of universe) {
     if (!updated.has(symbol) || state.positions.has(symbol)) continue;
@@ -112,7 +127,10 @@ function onBatch(state: BarsState, batch: Batch): (BuyInput | SellInput)[] {
     if (window === undefined || close === null || index === undefined || window.values.length < LOOKBACK) continue;
 
     // close / SMA24 <= 0.975, expressed without division: 320 * close <= 13 * sum24.
-    if (close * 320n <= window.sum * 13n) {
+    const deepDip = close * 320n <= window.sum * 13n;
+    const fallbackDip = filledOrderCount < MIN_FILLED_ORDERS_FOR_PRIMARY_SIGNAL
+      && close * 4800n <= window.sum * 197n;
+    if (deepDip || fallbackDip) {
       candidates.push({ symbol, close, sum: window.sum, universeIndex: index });
     }
   }
